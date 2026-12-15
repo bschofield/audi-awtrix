@@ -63,7 +63,7 @@ Create `config.json`:
 ```
 
 - `home`: Your home coordinates (enables location features). Get from Google Maps or similar.
-- `vehicles`: Map of VIN → display name.
+- `vehicles`: Map of VIN → display name. To list the VINs on your account, fill in `username` and `password` and run `python3 audi_connect.py -c config.json`.
 
 ## Signing in to Audi
 
@@ -129,6 +129,7 @@ Messages have a 15-minute lifetime and disappear from the display if not refresh
 - Shows: `Q4 - CONNECTION ERROR`.
 - Icon: Error icon.
 - Duration: 8 seconds.
+- Triggered when a vehicle's data cannot be read. If the sign-in itself fails, nothing is pushed and the existing messages expire after 15 minutes.
 
 ### Parked Away
 
@@ -153,7 +154,7 @@ Edit the constants at the top of `audi_awtrix.py` to customize:
 
 **Display not updating**: Check AWTRIX IP, network connectivity, and downloaded icons.
 
-**Script errors**: Check `/tmp/audi_awtrix.log` and verify VINs in config.
+**Script errors**: Check the log file your cron entry writes to and verify VINs in config.
 
 ## Caching
 
@@ -162,7 +163,7 @@ Edit the constants at the top of `audi_awtrix.py` to customize:
 
 ## Security
 
-- Keep config file secure (contains credentials).
+- Keep config file secure (contains credentials): `chmod 600 config.json`.
 - Tokens are auto-cached in `~/.audi_tokens.json` with restricted permissions.
 
 ## Credits

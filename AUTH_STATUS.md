@@ -22,8 +22,8 @@ Two things came up on the first real logins and are handled in code:
   `identity.vwgroup.io/v2/login/ui/marketing-consent`. The script posts the page's own "Not now"
   request to `.../marketing-consent/skip`, with no channel opted in. Audi asked twice in a row, once
   for `AUDI-Marketing` and once for `AUDI-Importer-marketing`. The second prompt arrives as the
-  HTTP 200 response to the first skip, not as a redirect. A skipped prompt was not shown again on the
-  next login.
+  HTTP 200 response to the first skip, not as a redirect. Skipped prompts were not shown again on
+  later logins the same day.
 - **Lockout protection.** A password sign-in that is rejected or blocked sets `login_failed_at` in
   the token file, and the password is not tried again for 6 hours (`LOGIN_RETRY_COOLDOWN`). Network
   errors do not start the cooldown.
@@ -33,7 +33,8 @@ Two things came up on the first real logins and are handled in code:
 | Log message | Meaning | What to do |
 |---|---|---|
 | `Audi rejected the e-mail or the password` | Wrong credentials | Fix `config.json`, delete `~/.audi_tokens.json`, run again |
-| `captcha ...` or `login stopped at a page this script cannot clear (screen=..., title=...)` | A page the script cannot answer, such as a captcha or new terms | Run `python3 audi_connect.py --browser-login` once |
+| `captcha ...`, `login stopped at a page this script cannot clear (screen=..., title=...)` or `cannot skip this marketing-consent page` | A page the script cannot answer, such as a captcha or new terms | Run `python3 audi_connect.py --browser-login` once |
+| `sign-in ended without a code: ...` | Audi refused the sign-in after the password step and gave the reason shown | Act on the reason, or try the browser login to see Audi's own message |
 | `will not be retried before ...` | Cooldown after one of the two failures above | Fix the cause, then delete `~/.audi_tokens.json` |
 | `Token refresh failed: HTTP ...` | The token endpoint failed without rejecting the token | Nothing: the next run tries again |
 | `Code exchange failed` or `invalid assertion headers` | Audi has changed the token endpoint | See the upstream links below |

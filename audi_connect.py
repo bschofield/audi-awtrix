@@ -119,13 +119,18 @@ def build_authorize_url(code_challenge, state):
     return AUTH0_AUTHORIZE_URL + "?" + urlencode(params)
 
 
+def without_query(url):
+    """The URL without its query string and fragment."""
+    return url.split("?", 1)[0].split("#", 1)[0]
+
+
 def code_from_callback(location, state):
     """Return the authorization code if `location` is the registered callback.
 
-    Returns None for any other URL. The code is accepted only for the OAuth
-    state of this attempt.
+    Returns None for any other URL, and for a callback that carries no code.
+    The code is accepted only for the OAuth state of this attempt.
     """
-    if not location or location.split("?", 1)[0].split("#", 1)[0] != AUTH0_REDIRECT_URI:
+    if not location or without_query(location) != AUTH0_REDIRECT_URI:
         return None
     query = parse_qs(urlsplit(location).query)
     codes = query.get("code")
@@ -199,7 +204,9 @@ def _page_title(html):
     return re.sub(r"\s+", " ", match.group(1)).strip()[:80] if match else ""
 
 
-_IDK_DATA = re.compile(r"window\._IDK\s*=\s*(\{[\s\S]*?\});")
+# --- Marketing-consent page helper -------------------------------------------
+
+_IDK_ASSIGNMENT = re.compile(r"window\._IDK\s*=\s*")
 
 
 def _marketing_skip_form(url, html):
@@ -211,10 +218,11 @@ def _marketing_skip_form(url, html):
     ioBroker.vw-connect send). Returns None if the page lacks the data.
     """
     data = None
-    match = _IDK_DATA.search(html or "")
+    match = _IDK_ASSIGNMENT.search(html or "")
     if match:
         try:
-            data = json.loads(match.group(1)).get("Data")
+            idk, _ = json.JSONDecoder().raw_decode(html, match.end())
+            data = idk.get("Data")
         except (ValueError, AttributeError):
             data = None
     if not isinstance(data, dict):
@@ -295,21 +303,24 @@ class Auth0HeadlessLogin:
         )
         return location if status in REDIRECT_STATUSES and location else None
 
-    async def _skip_marketing_consent(self, url, html):
-        """Answer the marketing-consent prompts with "Not now". Returns the Location to resume at.
+    async def _skip_marketing_consent(self, url, html, answered):
+        """Answer marketing-consent prompts with "Not now". Returns the Location to resume at.
 
         Audi can ask more than once (for AUDI AG, then for the national importer).
-        Each further prompt is served in place as the response to the previous skip.
+        A further prompt is served in place, as the response to the previous skip.
+        `answered` collects the prompts answered during this sign-in, so that a
+        prompt which comes back stops the sign-in instead of looping.
         """
         skip_url = MARKETING_CONSENT_URL + "/skip"
         where = urlsplit(url)
         headers = dict(self.FORM_HEADERS)
         headers["Origin"] = f"{where.scheme}://{where.netloc}"
-        answered = set()
         for _ in range(self.MAX_CONSENT_PROMPTS):
             form = _marketing_skip_form(url, html)
             if form is None:
-                raise AudiLoginUnavailable("marketing-consent page lacks the data to skip it")
+                raise AudiLoginUnavailable(
+                    f"cannot skip this marketing-consent page (title={_page_title(html)!r})"
+                )
             prompt = form.get("mdKey", "")
             if prompt in answered:
                 raise AudiLoginUnavailable("marketing-consent prompt came back after 'Not now'")
@@ -326,47 +337,52 @@ class Auth0HeadlessLogin:
             url = skip_url
         raise AudiLoginUnavailable("marketing-consent prompts did not end")
 
-    async def _follow_to_code(self, location, base, state):
+    async def _follow_to_code(self, location, state):
         """Follow the redirect chain after the credential POST to the callback code."""
-        current = base
-        consent_skipped = False
+        current = AUTH0_BASE_URL
+        answered_prompts = set()
         for _ in range(self.MAX_HOPS):
             if not location:
                 raise AudiLoginUnavailable("redirect chain stopped with no next step")
             target = urljoin(current, location)
-            if target.split("?", 1)[0] == AUTH0_REDIRECT_URI:
-                code = code_from_callback(target, state)
-                if code:
-                    return code
-                raise AudiLoginUnavailable("reached the callback without a code")
+            code = code_from_callback(target, state)
+            if code:
+                return code
+            if without_query(target) == AUTH0_REDIRECT_URI:
+                # Auth0 reports a refused sign-in as ?error=... on the callback
+                query = parse_qs(urlsplit(target).query)
+                error = (query.get("error_description") or query.get("error") or ["no error given"])[0]
+                raise AudiLoginUnavailable(f"sign-in ended without a code: {error}")
+
             status, next_location, body = await self._request(
                 "GET", target, headers=self.GET_HEADERS
             )
             if status in REDIRECT_STATUSES:
                 current, location = target, next_location
                 continue
-            where = urlsplit(target)
-            if status == 200:
-                if target.split("?", 1)[0] == MARKETING_CONSENT_URL and not consent_skipped:
-                    location = await self._skip_marketing_consent(target, body)
-                    current = MARKETING_CONSENT_URL + "/skip"
-                    consent_skipped = True
-                    continue
-                screen = _acul_screen_name(target, body)
-                if screen and "passkey" in screen:
-                    resumed = await self._skip_passkey(target, body)
-                    if resumed:
-                        current, location = target, resumed
-                        continue
-                    raise AudiLoginUnavailable("passkey-enrollment decline did not resume")
-                if _acul_captcha_present(body):
-                    raise AudiLoginUnavailable("captcha after the login step")
+            if status != 200:
+                where = urlsplit(target)
                 raise AudiLoginUnavailable(
-                    f"login stopped at a page this script cannot clear "
-                    f"(screen={screen or '?'}, title={_page_title(body)!r})"
+                    f"login stopped with HTTP {status} at {where.hostname}{where.path}"
                 )
+
+            # A rendered page: clear it if it is one of the known optional prompts
+            if without_query(target) == MARKETING_CONSENT_URL:
+                location = await self._skip_marketing_consent(target, body, answered_prompts)
+                current = MARKETING_CONSENT_URL + "/skip"
+                continue
+            screen = _acul_screen_name(target, body)
+            if screen and "passkey" in screen:
+                location = await self._skip_passkey(target, body)
+                if not location:
+                    raise AudiLoginUnavailable("passkey-enrollment decline did not resume")
+                current = target
+                continue
+            if _acul_captcha_present(body):
+                raise AudiLoginUnavailable("captcha after the login step")
             raise AudiLoginUnavailable(
-                f"login stopped with HTTP {status} at {where.hostname}{where.path}"
+                f"login stopped at a page this script cannot clear "
+                f"(screen={screen or '?'}, title={_page_title(body)!r})"
             )
         raise AudiLoginUnavailable("redirect chain did not reach the callback")
 
@@ -378,7 +394,7 @@ class Auth0HeadlessLogin:
         """
         # 1) GET /authorize: redirects to the login screen and carries the Auth0
         #    transaction state.
-        status, location, body = await self._request(
+        status, location, _ = await self._request(
             "GET", authorize_url, headers=self.GET_HEADERS
         )
         if not location:
@@ -405,7 +421,9 @@ class Auth0HeadlessLogin:
         auth0_state = (
             parse_qs(urlsplit(screen_url).query).get("state") or [auth0_state]
         )[0]
-        if status == 200 and _acul_captcha_present(body):
+        if status != 200:
+            raise AudiLoginUnavailable(f"login screen returned HTTP {status}")
+        if _acul_captcha_present(body):
             raise AudiLoginUnavailable("captcha at the login screen")
         if not auth0_state:
             raise AudiLoginUnavailable("no login-transaction state in the authorize redirect")
@@ -414,7 +432,8 @@ class Auth0HeadlessLogin:
             # (identifier-first) sequence is unproven, so don't guess at it.
             raise AudiLoginUnavailable("login page asked for the e-mail on its own screen")
 
-        # 3) E-mail and password in ONE POST to /u/login.
+        # 3) E-mail and password in ONE POST to /u/login. The URL is built from
+        #    AUTH0_BASE_URL, so the password only ever goes to that host.
         form = urlencode(
             {
                 "state": auth0_state,
@@ -454,7 +473,7 @@ class Auth0HeadlessLogin:
 
         # 4) Settle, then follow the redirect chain to the callback's ?code=.
         await asyncio.sleep(self.SETTLE_SECONDS)
-        return await self._follow_to_code(location, AUTH0_BASE_URL, state)
+        return await self._follow_to_code(location, state)
 
 
 class AudiConnect:
@@ -479,20 +498,19 @@ class AudiConnect:
             await self.session.close()
 
     def _load_tokens(self):
-        """Load cached tokens from file."""
-        if TOKEN_FILE.exists():
-            try:
-                data = json.loads(TOKEN_FILE.read_text())
-                self.access_token = data.get("access_token")
-                self.refresh_token = data.get("refresh_token")
-                if data.get("token_expiry"):
-                    self.token_expiry = datetime.fromisoformat(data["token_expiry"])
-                if data.get("login_failed_at"):
-                    self.login_failed_at = datetime.fromisoformat(data["login_failed_at"])
-                return True
-            except Exception as e:
-                log(f"Failed to load tokens: {e}")
-        return False
+        """Load cached tokens from file, if there is one."""
+        if not TOKEN_FILE.exists():
+            return
+        try:
+            data = json.loads(TOKEN_FILE.read_text())
+            self.access_token = data.get("access_token")
+            self.refresh_token = data.get("refresh_token")
+            if data.get("token_expiry"):
+                self.token_expiry = datetime.fromisoformat(data["token_expiry"])
+            if data.get("login_failed_at"):
+                self.login_failed_at = datetime.fromisoformat(data["login_failed_at"])
+        except Exception as e:
+            log(f"Failed to load tokens: {e}")
 
     def _save_tokens(self):
         """Save tokens to file, readable by the owner only.
@@ -513,6 +531,7 @@ class AudiConnect:
         tmp_file = str(TOKEN_FILE) + ".tmp"
         fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
+            # The mode given to os.open does not apply to a leftover temporary file
             os.fchmod(f.fileno(), 0o600)
             json.dump(data, f, indent=2)
         os.replace(tmp_file, str(TOKEN_FILE))
@@ -536,6 +555,7 @@ class AudiConnect:
         }
         async with self.session.post(
             AUTH0_TOKEN_URL,
+            # Spaces as %20 rather than +, as audi_connect_ha sends them
             data=urlencode(data).replace("+", "%20"),
             headers=headers,
             allow_redirects=False,
@@ -646,7 +666,6 @@ class AudiConnect:
         if not secrets.compare_digest(returned, state):
             raise AudiAuthError("The pasted address belongs to a different sign-in attempt")
 
-        self._load_tokens()
         await self._exchange_code(code, code_verifier)
         log(f"Login successful! Tokens saved to {TOKEN_FILE}")
 
@@ -677,9 +696,13 @@ class AudiConnect:
         return True
 
     async def authenticated_get(self, url, max_retries=3):
-        """Authenticated GET with auto-refresh on 401 and retry on 5xx."""
-        refreshed = False
-        for attempt in range(max_retries):
+        """Authenticated GET. Renews the token once on 401 and retries on 5xx.
+
+        Returns (status, body text).
+        """
+        renewed = False
+        attempt = 1
+        while True:
             headers = {
                 "User-Agent": USER_AGENT,
                 "Authorization": f"Bearer {self.access_token}",
@@ -688,17 +711,20 @@ class AudiConnect:
                 "X-App-Name": "myAudi",
             }
             async with self.session.get(url, headers=headers) as resp:
-                if resp.status == 401 and not refreshed:
-                    log("Token expired, refreshing...")
-                    await self._renew_tokens()
-                    refreshed = True
-                    continue
-                if 500 <= resp.status < 600 and attempt < max_retries - 1:
-                    delay = 2 ** attempt
-                    log(f"Got {resp.status}, retrying in {delay}s (attempt {attempt + 1}/{max_retries})...")
-                    await asyncio.sleep(delay)
-                    continue
-                return resp.status, await resp.text()
+                status, text = resp.status, await resp.text()
+
+            if status == 401 and not renewed:
+                log("Access token rejected, renewing...")
+                await self._renew_tokens()
+                renewed = True
+                continue
+            if 500 <= status < 600 and attempt < max_retries:
+                delay = 2 ** (attempt - 1)
+                log(f"Got {status}, retrying in {delay}s (attempt {attempt}/{max_retries})...")
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            return status, text
 
     async def get_vehicles(self):
         """Get list of vehicles from cariad.digital API."""

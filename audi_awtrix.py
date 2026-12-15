@@ -32,8 +32,8 @@ STATUS_URL = "https://emea.bff.cariad.digital/vehicle/v1/vehicles/{vin}/selectiv
 PARKING_URL = "https://emea.bff.cariad.digital/vehicle/v1/vehicles/{vin}/parkingposition"
 
 # Display configuration
-DURATION_HOME = 8 # seconds
-DURATION_DRIVING = 8 # seconds
+DURATION_HOME = 8  # seconds
+DURATION_DRIVING = 8  # seconds
 DURATION_PARKED = 16  # seconds
 DISPLAY_LIFETIME = 900  # seconds (15 minutes)
 DISPLAY_TEXT_CASE = 2  # AWTRIX text case (0=global setting, 1=uppercase, 2=as sent)
@@ -262,8 +262,8 @@ def reverse_geocode(lat: float, lon: float, cache_file: Optional[Path] = None) -
         return None
 
 
-def push_app(awtrix_url: str, name: str, soc: int, charging_state: str, icon: str = None, location: str = None, duration: int = DURATION_HOME):
-    """Push a custom app to AWTRIX."""
+def push_app(awtrix_url: str, name: str, soc: int, charging_state: str, icon: Optional[str] = None, location: Optional[str] = None, duration: int = DURATION_HOME) -> str:
+    """Push a custom app to AWTRIX. Returns the text sent to the display."""
     # Determine icon: charging/error override location-based icons
     if charging_state == "charging":
         icon = BATTERY_ICON_CHARGING
@@ -319,8 +319,12 @@ async def get_soc(audi, vin: str) -> dict:
     return json.loads(text)
 
 
-async def get_parking_position(audi, vin: str) -> dict:
-    """Get parking position. Returns None if car is driving (204), 'unknown' if status unknown (404)."""
+async def get_parking_position(audi, vin: str):
+    """Get parking position.
+
+    Returns the position data, None if the car is driving (204), or
+    PARKING_UNKNOWN if the API does not know (404).
+    """
     url = PARKING_URL.format(vin=vin)
     status, text = await audi.authenticated_get(url)
     if status == 204:
@@ -424,7 +428,8 @@ async def main():
                 log(f"{name}: {soc}% {status_msg} -> \"{display_text}\"")
 
             except Exception as e:
-                log(f"{name} ({vin}): ERROR - {e}")
+                # Include the type: some errors (a timeout, a missing key) say little on their own
+                log(f"{name} ({vin}): ERROR - {type(e).__name__}: {e}")
                 display_text = push_app(awtrix_url, name, 0, "error", location="CONNECTION ERROR")
                 log(f"{name}: error -> \"{display_text}\"")
 
