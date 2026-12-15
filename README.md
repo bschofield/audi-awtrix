@@ -1,7 +1,5 @@
 # Audi AWTRIX Battery and Location Monitor
 
-> **Broken since October 2026:** Audi has blocked headless logins to Audi Connect. See [AUTH_STATUS.md](AUTH_STATUS.md).
-
 Display your Audi EV battery status on an AWTRIX 3 display (Ulanzi TC001) with location awareness.
 
 ![Example Display](awtrix.png)
@@ -66,6 +64,22 @@ Create `config.json`:
 
 - `home`: Your home coordinates (enables location features). Get from Google Maps or similar.
 - `vehicles`: Map of VIN → display name.
+
+## Signing in to Audi
+
+The first run signs in to myAudi with the e-mail and password from `config.json`. Later runs reuse the cached tokens and do not send the password again.
+
+- **Marketing prompts**: If Audi shows its "consent to personalised communications" prompt during sign-in, the script answers "Not now". It never opts in.
+- **Blocked sign-in**: If Audi puts a captcha or a new terms page in front of the login, sign in once in a browser instead:
+
+  ```bash
+  python3 audi_connect.py --browser-login
+  ```
+
+  Open the printed link, sign in, then paste the address of the `localhost:8080` page the browser fails to load.
+- **Failed sign-in**: After a rejected or blocked password sign-in, the script waits 6 hours before trying the password again, so a cron job cannot get the account locked. To retry sooner, fix the cause and delete `~/.audi_tokens.json`.
+
+[AUTH_STATUS.md](AUTH_STATUS.md) records how the login works and what to check if it breaks.
 
 ## Usage
 
@@ -135,7 +149,7 @@ Edit the constants at the top of `audi_awtrix.py` to customize:
 
 ## Troubleshooting
 
-**Authentication fails**: Verify credentials and active Audi Connect subscription.
+**Authentication fails**: Verify credentials and active Audi Connect subscription, then see [Signing in to Audi](#signing-in-to-audi). The log names the page the sign-in stopped at.
 
 **Display not updating**: Check AWTRIX IP, network connectivity, and downloaded icons.
 
@@ -143,7 +157,7 @@ Edit the constants at the top of `audi_awtrix.py` to customize:
 
 ## Caching
 
-- **Authentication tokens**: Auto-cached in `~/.audi_tokens.json` to avoid repeated logins.
+- **Authentication tokens**: Auto-cached in `~/.audi_tokens.json`. The access token lasts an hour and is renewed with the cached refresh token, without a new login.
 - **Reverse geocoding**: Optional SQLite LRU cache (max 10k entries) for location lookups. Enable with `-g` / `--geocode-cache` option to reduce API calls to OpenStreetMap Nominatim. Coordinates are rounded to ~11m precision for cache hits. Least recently used entries are automatically evicted when the cache is full.
 
 ## Security
@@ -153,7 +167,7 @@ Edit the constants at the top of `audi_awtrix.py` to customize:
 
 ## Credits
 
-Built with Claude. Audi Connect API client adapted from [audiconnect](https://github.com/arjenvrh/audi_connect_ha).
+Built with Claude. Audi Connect API client adapted from [audi_connect_ha](https://github.com/audiconnect/audi_connect_ha). The browserless sign-in comes from [VW Group Connect](https://github.com/its-me-prash/vwgroup-connect-ha) by Prash Balan, by way of audi_connect_ha.
 
 ## License
 

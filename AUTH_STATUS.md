@@ -1,78 +1,68 @@
-# Auth status: BROKEN since mid-October 2026
+# Auth status: WORKING since 2026-12-15
 
-Last checked: **2026-10-16**. `python3 audi_awtrix.py --config config.json` fails at login and the
-display gets no data. The cause is a server-side lockout by Audi/CARIAD. There is no bug in this
-repo's code to fix.
+Last checked: **2026-12-15**. `python3 audi_awtrix.py --config config.json` signs in, refreshes its
+token, reads both data endpoints and updates the display. Tested on a UK (GB market) account.
 
-## Symptom
+## How the login works now
 
-```
-[...] Got authorization code: eyJraWQiOiI2YWNhYzRl...
-Exception: Token exchange failed: 400 - {"error":"invalid assertion headers"}
-```
+`audi_connect.py` uses the myAudi **Auth0** login at `group.identity.vwgroup.io`. Its token endpoint
+does not ask for a Play Integrity attestation, which is what closed the old paths.
 
-This is raised from the "Step 4: Exchange code for tokens" block of `AudiConnect.login()` in
-`audi_connect.py`. Everything before that step still works: the HTML login scrape, the email and
-password submission, the consent redirects and getting the authorization code.
+1. A cached access token in `~/.audi_tokens.json` is used while it is valid (it lasts 1 hour).
+2. Otherwise the cached refresh token is exchanged at `https://group.identity.vwgroup.io/oauth/token`.
+3. Otherwise `Auth0HeadlessLogin` signs in with e-mail and password: it fetches `/authorize`, posts
+   both to `/u/login` in one request, follows the redirects to the `localhost:8080` callback and
+   exchanges the code with PKCE.
+4. The access token is sent as a bearer token to `emea.bff.cariad.digital`. No `X-QMAuth` header and
+   no MBB token are involved any more.
 
-## Why: every headless login path is closed
+Two things came up on the first real logins and are handled in code:
 
-| Path | Status (2026-10-16) | Error |
+- **Marketing-consent prompts.** After the password is accepted, Audi redirects to
+  `identity.vwgroup.io/v2/login/ui/marketing-consent`. The script posts the page's own "Not now"
+  request to `.../marketing-consent/skip`, with no channel opted in. Audi asked twice in a row, once
+  for `AUDI-Marketing` and once for `AUDI-Importer-marketing`. The second prompt arrives as the
+  HTTP 200 response to the first skip, not as a redirect. A skipped prompt was not shown again on the
+  next login.
+- **Lockout protection.** A password sign-in that is rejected or blocked sets `login_failed_at` in
+  the token file, and the password is not tried again for 6 hours (`LOGIN_RETRY_COOLDOWN`). Network
+  errors do not start the cooldown.
+
+## If it breaks
+
+| Log message | Meaning | What to do |
 |---|---|---|
-| Password / authorization-code + PKCE (what this repo does) | Blocked since ~July 2026 | `400 invalid assertion headers` on `POST https://emea.bff.cariad.digital/auth/v1/idk/oidc/token` |
-| OAuth Device Authorization Grant (RFC 8628), upstream's July workaround | Blocked ~early Oct 2026 | `unauthorized_client: client is not allowed to use the device_code grant` from `https://identity.vwgroup.io/oidc/v1/device_authorization` |
-| `refresh_token` grant on an existing token | Blocked since ~2026-10-12 | `invalid assertion headers` |
+| `Audi rejected the e-mail or the password` | Wrong credentials | Fix `config.json`, delete `~/.audi_tokens.json`, run again |
+| `captcha ...` or `login stopped at a page this script cannot clear (screen=..., title=...)` | A page the script cannot answer, such as a captcha or new terms | Run `python3 audi_connect.py --browser-login` once |
+| `will not be retried before ...` | Cooldown after one of the two failures above | Fix the cause, then delete `~/.audi_tokens.json` |
+| `Token refresh failed: HTTP ...` | The token endpoint failed without rejecting the token | Nothing: the next run tries again |
+| `Code exchange failed` or `invalid assertion headers` | Audi has changed the token endpoint | See the upstream links below |
 
-- The token endpoint now requires a **Google Play Integrity attestation**: a Google-signed verdict
-  from a real Android device running the genuine myAudi APK. It cannot be generated in Python and
-  cannot be extracted from the APK.
-- `X-QMAuth` is **not** the problem. Requests get past the QMAuth check and fail at the assertion
-  check. Don't spend time hunting for a new QMAuth secret.
-- The hybrid OIDC flow that fixed VW/Cupra connectors gets `invalid client` for the Audi client
-  (reported upstream).
-- The client ID `09b6cbec-cd19-4589-82fd-363dfa8c24da@apps_vw-dilab_com` is still current. The
-  market config (`content.app.my.audi.com/.../market/GB/en`) doesn't supply an
-  `idkClientIDAndroidLive` override.
-- There is no cached `~/.audi_tokens.json` on this machine, so there's no surviving token to
-  limp along on. Refresh is blocked anyway.
-- VW Group posted "login-flow changes" notices around 2026-10-06. The VW brand integrations went
-  through the same sequence earlier in 2026: new logins blocked first, then existing tokens
-  invalidated.
+The browser login needs no password in `config.json`. It was not tested here, because the headless
+login worked. It is the same flow upstream has shipped as stable since v2.5.2.
 
 ## Where to look for news
 
-- audi_connect_ha [#891](https://github.com/audiconnect/audi_connect_ha/issues/891): refresh rejected, `invalid assertion headers`
-- audi_connect_ha [#893](https://github.com/audiconnect/audi_connect_ha/issues/893): device code `unauthorized_client`
-- audi_connect_ha [#772](https://github.com/audiconnect/audi_connect_ha/issues/772): original Play Integrity analysis and the device-code workaround
+- audi_connect_ha [#903](https://github.com/audiconnect/audi_connect_ha/issues/903): maintainers' status issue for the authentication change
+- audi_connect_ha [#905](https://github.com/audiconnect/audi_connect_ha/pull/905): Auth0 browser login (stable in v2.5.2, 2026-11-10)
+- audi_connect_ha [#928](https://github.com/audiconnect/audi_connect_ha/pull/928): headless e-mail and password login (beta v2.5.3b2, 2026-12-15), the source of `Auth0HeadlessLogin`
+- [evcc `vwidentity/endpoint.go`](https://github.com/evcc-io/evcc/blob/master/vehicle/vag/vwidentity/endpoint.go): reference for the marketing-consent skip
 - [robinostlund/homeassistant-volkswagencarnet#977](https://github.com/robinostlund/homeassistant-volkswagencarnet/issues/977): VW Group-wide thread, including EU Data Act discussion
 - Recent upstream commits: `gh api repos/audiconnect/audi_connect_ha/commits?per_page=10`
 
-## Quick probes to re-check
+## History
 
-```bash
-# 1. Does discovery advertise anything new (e.g. device_authorization_endpoint, new grants)?
-curl -s https://emea.bff.cariad.digital/auth/v1/idk/oidc/openid-configuration | python3 -m json.tool
+- **Until July 2026:** password login with authorization code and PKCE against the IDK token
+  endpoint on the CARIAD BFF.
+- **July 2026:** that endpoint began to require a Google Play Integrity attestation for new logins
+  (`400 invalid assertion headers`). Existing refresh tokens kept working, and upstream moved new
+  logins to the OAuth device-code grant.
+- **Early October 2026:** the device-code grant was blocked (`unauthorized_client`). It still is, as
+  of 2026-12-15.
+- **2026-10-12:** refresh tokens from the old endpoint were rejected too. This repo was documented as
+  broken on 2026-10-16.
+- **2026-11-10:** upstream restored login through the Auth0 tenant with a browser step.
+- **2026-12-15:** upstream released the headless variant as a beta. It was ported here the same day.
 
-# 2. Is the device-code grant allowed again? Success returns device_code/user_code/verification_uri.
-curl -s -X POST https://identity.vwgroup.io/oidc/v1/device_authorization \
-  -H 'Accept: application/json' -H 'X-App-Version: 4.31.0' -H 'X-App-Name: myAudi' \
-  -H 'Content-Type: application/x-www-form-urlencoded' \
-  --data 'client_id=09b6cbec-cd19-4589-82fd-363dfa8c24da%40apps_vw-dilab_com&scope=openid%20mbb%20profile%20badge%20cars%20dealers%20vin'
-
-# 3. Does the full password flow work again?
-python3 audi_awtrix.py --config config.json
-```
-
-## Options when picking this up
-
-1. **Upstream has a new working flow.** Port it into `audi_connect.py`. Upstream's
-   `custom_components/audiconnect/audi_services.py` is the reference (`_discover_endpoints`,
-   `request_device_code`, `poll_device_token`, `login_with_refresh_token`, `_finalize_session`).
-   If it is device-code again: login needs a one-time browser approval, then runs on the persisted
-   refresh token. Note that upstream sends **no** `X-QMAuth` on refresh or device polling, while
-   `_refresh_tokens()` here does. Drop it if porting.
-2. **EU Data Act portal.** VW Group offers B2C data as periodic file exports (reportedly every
-   15 minutes, but the data's median age has been measured at ~2.5 hours). The script could poll
-   those files instead of the live API, if staleness is acceptable for the display.
-3. **Android bridge.** A real device produces Play Integrity tokens for the script. This would be
-   a separate project, not a patch here.
+If the Auth0 path is closed in turn, the remaining option is the EU Data Act portal: read-only file
+exports roughly every 15 minutes, with data that users report can lag by hours.
